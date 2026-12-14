@@ -29,25 +29,90 @@ find_codex_rate_limit_helper() {
   return 1
 }
 
+# Use the same classification for old caches, new failures and diagnostics.
+# An expired access token alone does not imply a dead refresh token.
+retry_kind() {
+  jq -Rrs '
+    if test("not allowed for this organization";"i") then "org-policy"
+    elif test("rate[ _-]?limit(ed| exceeded|_error| reached)|too many requests|(^|[^0-9])429([^0-9]|$)";"i") then "rate-limit"
+    elif test("refresh[ _-]?token (has (been )?)?(expired|revoked|reused|already been used)|refresh_token_(expired|reused|revoked)|invalid_grant|token_reused|not a full OAuth login|stored Claude OAuth token is empty";"i") then "re-login"
+    else "retry" end'
+}
+
+# Print a reason and succeed only while a bulk check should be deferred.
+# A newer login releases the hold. Single-account refresh always bypasses it.
+retry_hold() {
+  local provider="$1" name="$2" usage source kind attempt checked now delay remaining
+  usage="$(usage_file "$provider" "$name")"
+  [[ -s "$usage" ]] || return 1
+  local row
+  row="$(jq -er 'select(.status=="error") |
+    [(.retry.kind // "legacy"), (.retry.attempt // 1),
+     (try (.checked_at | fromdateiso8601) catch 0)] | @tsv' "$usage" 2>/dev/null)" || return 1
+  IFS=$'\t' read -r kind attempt checked <<<"$row"
+  if [[ "$kind" == legacy ]]; then
+    kind="$(jq -r '.error // ""' "$usage" | retry_kind)"
+  fi
+  source="$("${provider}_account_file" "$name")"
+  [[ "$source" -nt "$usage" ]] && return 1
+  if [[ "$provider" == codex && "$CODEX_HOME_DIR/auth.json" -nt "$usage" &&
+        "$(active_codex_name)" == "$name" ]] &&
+     validate_codex_auth "$CODEX_HOME_DIR/auth.json" &&
+     [[ "$(codex_identity_key "$CODEX_HOME_DIR/auth.json")" == "$(codex_identity_key "$source")" ]] &&
+     codex_auth_newer "$CODEX_HOME_DIR/auth.json" "$source"; then
+    return 1
+  fi
+  [[ "$attempt" =~ ^[1-9][0-9]?$ && "$checked" =~ ^[0-9]+$ ]] || return 1
+  (( attempt > 7 )) && attempt=7
+  case "$kind" in
+    re-login) printf 'paused until re-login'; return 0 ;;
+    org-policy) delay=86400 ;;
+    rate-limit) delay=$((900 << (attempt - 1))) ;;
+    retry) delay=$((60 << (attempt - 1))) ;;
+    *) return 1 ;;
+  esac
+  if [[ "$kind" != org-policy ]] && (( delay > 3600 )); then delay=3600; fi
+  now="$(date +%s)"
+  remaining=$((checked + delay - now))
+  (( remaining > 0 && remaining <= delay )) || return 1
+  local minutes=$(( (remaining + 59) / 60 ))
+  if (( minutes >= 60 )); then
+    printf 'retry in %dh %dm' "$((minutes / 60))" "$((minutes % 60))"
+  else
+    printf 'retry in %dm' "$minutes"
+  fi
+}
+
 write_error_usage() {
   local provider="$1" name="$2" message="$3"
-  local destination
+  local destination kind attempt=1 previous tmp
   destination="$(usage_file "$provider" "$name")"
+  kind="$(retry_kind <<<"$message")"
+  if [[ "$provider" == claude && "$kind" == re-login && "$message" != *"Re-login"* ]]; then
+    message="$message Fix: Manage accounts -> $name -> Re-login OAuth."
+  fi
+  if [[ -s "$destination" ]]; then
+    previous="$(jq -er --arg kind "$kind" 'select(.status=="error" and .retry.kind==$kind) | .retry.attempt' "$destination" 2>/dev/null)" || previous=""
+    if [[ "$previous" =~ ^[1-7]$ ]]; then
+      attempt=$((previous < 7 ? previous + 1 : 7))
+    fi
+  fi
+  tmp="$(mktemp "$destination.XXXXXX")" || return 1
   jq -n \
     --arg provider "$provider" \
     --arg account "$name" \
     --arg checked "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    --arg error "$message" \
-    '{provider:$provider, account:$account, checked_at:$checked, status:"error", error:$error}' \
-    >"$destination.tmp"
-  chmod 600 "$destination.tmp"
-  mv -f "$destination.tmp" "$destination"
+    --arg error "$message" --arg kind "$kind" --argjson attempt "$attempt" \
+    '{provider:$provider, account:$account, checked_at:$checked, status:"error",
+      error:$error, retry:{kind:$kind, attempt:$attempt}}' >"$tmp" ||
+    { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$destination"
 }
 
 # /api/oauth/usage returns five_hour: null for accounts without a 5-hour window
 # (seen since 2026-11), so only seven_day is required for a usable response.
 claude_usage_response_ok() {
-  jq -e '(.seven_day | type) == "object"' >/dev/null 2>&1 <<<"$1"
+  jq -e '(.seven_day.utilization | type) == "number"' >/dev/null 2>&1 <<<"$1"
 }
 
 refresh_codex_account() {
@@ -58,35 +123,48 @@ refresh_codex_account() {
   [[ -f "$source" ]] || return 1
 
   local enabled
-  enabled="$(jq -r '.monitor.codex.enabled // true' "$CONFIG_FILE")"
+  enabled="$(jq -r '.monitor.codex.enabled != false' "$CONFIG_FILE")"
   [[ "$enabled" == "true" ]] || return 0
   require_command node
   require_command codex
 
   local runtime output timeout_seconds helper
-  runtime="$RUNTIME_DIR/codex-$name"
-  output="$RUNTIME_DIR/codex-$name-rate-limits.json"
+  local live="$CODEX_HOME_DIR/auth.json" input
+  runtime="$(mktemp -d "$RUNTIME_DIR/codex-$name-XXXXXX")" || return 1
+  output="$runtime/limits.json"
   timeout_seconds="$(jq -r '.monitor.codex.timeout_seconds // 120' "$CONFIG_FILE")"
   helper="$(find_codex_rate_limit_helper)" ||
     die "Missing Codex rate-limit helper. Reinstall with: curl -fsSL $APP_REPO_URL/raw/main/install.sh | bash"
   [[ -f "$helper" ]] || die "Missing Codex rate-limit helper: $helper"
 
-  rm -rf "$runtime"
-  mkdir -p "$runtime"
-  chmod 700 "$runtime"
-  cp "$source" "$runtime/auth.json"
+  cp "$source" "$runtime/stored" || { rm -rf "$runtime"; return 1; }
+  input="$runtime/stored"
+  if [[ "$(active_codex_name)" == "$name" && -f "$live" ]] &&
+     cp "$live" "$runtime/live" && validate_codex_auth "$runtime/live" &&
+     [[ "$(codex_identity_key "$runtime/live")" == "$(codex_identity_key "$input")" ]] &&
+     codex_auth_newer "$runtime/live" "$input"; then
+    input="$runtime/live"
+  fi
+  cp "$input" "$runtime/auth.json"
   chmod 600 "$runtime/auth.json"
 
   local status=0
   CODEX_HOME="$runtime" node "$helper" "$timeout_seconds" \
     >"$output" 2>"$output.stderr" || status=$?
 
+  # Discard a stale probe if the account was replaced during the request.
+  if ! cmp -s "$runtime/stored" "$source"; then
+    rm -rf "$runtime"
+    return 1
+  fi
   if [[ "$status" -eq 0 && -f "$runtime/auth.json" ]] && validate_codex_auth "$runtime/auth.json"; then
     cp "$runtime/auth.json" "$source.tmp"
     chmod 600 "$source.tmp"
     mv -f "$source.tmp" "$source"
 
-    if [[ "$mode" != "background" && "$(active_codex_name)" == "$name" ]]; then
+    # Only propagate a rotation of the exact session still in use.
+    if [[ "$mode" != "background" && "$(active_codex_name)" == "$name" ]] &&
+       cmp -s "$input" "$live" && ! cmp -s "$source" "$live"; then
       cp "$source" "$CODEX_HOME_DIR/auth.json.tmp"
       chmod 600 "$CODEX_HOME_DIR/auth.json.tmp"
       mv -f "$CODEX_HOME_DIR/auth.json.tmp" "$CODEX_HOME_DIR/auth.json"
@@ -97,9 +175,9 @@ refresh_codex_account() {
   limits="$(jq -c '.rateLimitsByLimitId.codex // .rateLimits // empty' "$output" 2>/dev/null)"
   if [[ -z "$limits" || "$limits" == "null" ]]; then
     local error_message
-    error_message="$(tail -1 "$output.stderr" 2>/dev/null)"
+    error_message="$(jq -r '.error.message // empty' "$output" 2>/dev/null)" || error_message=""
     [[ -n "$error_message" ]] ||
-      error_message="$(jq -r '.error.message // empty' "$output" 2>/dev/null)"
+      error_message="$(tail -1 "$output.stderr" 2>/dev/null)"
     [[ -n "$error_message" ]] ||
       error_message="Codex app-server returned no rate-limit metadata (exit $status)."
     write_error_usage codex "$name" "$error_message"
@@ -128,12 +206,13 @@ refresh_codex_account() {
       limits:{
         five_hour:{
           used_percent:($five_hour.usedPercent // null),
-          remaining_percent:(100 - ($five_hour.usedPercent // 0)),
+          remaining_percent:(if $five_hour.usedPercent == null then null else 100 - $five_hour.usedPercent end),
           resets_at_epoch:($five_hour.resetsAt // null)
         },
         weekly:{
           used_percent:($weekly.usedPercent // null),
-          remaining_percent:(100 - ($weekly.usedPercent // 0)),
+          duration_minutes:$weekly.windowDurationMins,
+          remaining_percent:(if $weekly.usedPercent == null then null else 100 - $weekly.usedPercent end),
           resets_at_epoch:($weekly.resetsAt // null)
         }
       }
@@ -156,12 +235,33 @@ _refresh_claude_for_usage() {
   return 0
 }
 
+# Preserve 429 even when a proxy sends an empty or non-JSON error page.
+claude_usage_request() {
+  local response code
+  response="$(curl -sS --max-time "$2" -w '\n%{http_code}' \
+    -H "Accept: application/json" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer $1" \
+    -H "anthropic-beta: oauth-2025-04-20" \
+    -H "User-Agent: ai-account-center/$APP_VERSION" \
+    "https://api.anthropic.com/api/oauth/usage" 2>/dev/null)" || return 0
+  code="${response##*$'\n'}"
+  if [[ "$code" == 429 ]]; then
+    printf '%s' '{"message":"HTTP 429 (rate limited)"}'
+  elif [[ "$code" =~ ^[0-9]{3}$ ]]; then
+    printf '%s' "${response%$'\n'*}"
+  else
+    printf '%s' "$response"
+  fi
+}
+
 refresh_claude_account() {
   local name="$1"
   local source token timeout_seconds enabled
+  local CLAUDE_REFRESH_ERROR="" CLAUDE_REFRESH_HTTP=""
   source="$(claude_account_file "$name")"
   [[ -f "$source" ]] || return 1
-  enabled="$(jq -r '.monitor.claude.enabled // true' "$CONFIG_FILE")"
+  enabled="$(jq -r '.monitor.claude.enabled != false' "$CONFIG_FILE")"
   [[ "$enabled" == "true" ]] || return 0
   require_command curl
 
@@ -199,52 +299,27 @@ refresh_claude_account() {
     elif _refresh_claude_for_usage "$name" "$source" "$is_live"; then
       token="$(sanitize_claude_token "$(jq -r '.claudeAiOauth.accessToken // empty' "$source")")"
     else
-      write_error_usage claude "$name" "Token expired and refresh failed (${CLAUDE_REFRESH_ERROR:-unknown}). Fix: Manage accounts -> $name -> Re-login OAuth."
+      write_error_usage claude "$name" "Token expired and refresh failed (${CLAUDE_REFRESH_ERROR:-unknown})."
       return 1
     fi
   fi
 
-  local response
-  response="$(
-    curl -sS --max-time "$timeout_seconds" \
-      -H "Accept: application/json" \
-      -H "Content-Type: application/json" \
-      -H "Authorization: Bearer $token" \
-      -H "anthropic-beta: oauth-2025-04-20" \
-      -H "User-Agent: ai-account-center/$APP_VERSION" \
-      "https://api.anthropic.com/api/oauth/usage" 2>/dev/null
-  )"
-
-  local usage="$response" source_type="usage_endpoint"
-  if ! claude_usage_response_ok "$response"; then
-    local message
-    message="$(jq -r '.error.message // .message // "Claude usage request failed."' <<<"$response" 2>/dev/null)"
-    if [[ "$message" == "Invalid authentication credentials" && "$in_session" != "1" ]] &&
+  local usage message source_type="usage_endpoint" retried=0
+  while true; do
+    usage="$(claude_usage_request "$token" "$timeout_seconds")"
+    claude_usage_response_ok "$usage" && break
+    message="$(jq -r '.error.message // .message // "Claude usage request failed."' <<<"$usage" 2>/dev/null)" || message=""
+    if [[ "$message" == "Invalid authentication credentials" && "$in_session" != 1 && "$retried" == 0 ]] &&
        _refresh_claude_for_usage "$name" "$source" "$is_live"; then
-      token="$(jq -r '.claudeAiOauth.accessToken // empty' "$source")"
-      token="$(sanitize_claude_token "$token")"
-      response="$(
-        curl -sS --max-time "$timeout_seconds" \
-          -H "Accept: application/json" \
-          -H "Content-Type: application/json" \
-          -H "Authorization: Bearer $token" \
-          -H "anthropic-beta: oauth-2025-04-20" \
-          -H "User-Agent: ai-account-center/$APP_VERSION" \
-          "https://api.anthropic.com/api/oauth/usage" 2>/dev/null
-      )"
-      usage="$response"
-      if claude_usage_response_ok "$response"; then
-        message=""
-      else
-        message="$(jq -r '.error.message // .message // "Claude usage request failed."' <<<"$response" 2>/dev/null)"
-      fi
+      retried=1
+      token="$(sanitize_claude_token "$(jq -r '.claudeAiOauth.accessToken // empty' "$source")")"
+      continue
     fi
-    [[ -z "$message" ]] || {
-      [[ -n "$CLAUDE_REFRESH_ERROR" ]] && message="$message (token refresh: $CLAUDE_REFRESH_ERROR). Fix: Manage accounts -> $name -> Re-login OAuth."
-      write_error_usage claude "$name" "$message"
-      return 1
-    }
-  fi
+    [[ -n "$message" ]] || message="Claude usage unavailable (empty or invalid response). Check network and retry."
+    [[ -n "$CLAUDE_REFRESH_ERROR" ]] && message="$message (token refresh: $CLAUDE_REFRESH_ERROR)."
+    write_error_usage claude "$name" "$message"
+    return 1
+  done
   backfill_claude_account_identity "$name" || true
 
   local destination
@@ -281,35 +356,45 @@ refresh_claude_account() {
 }
 
 refresh_all() {
-  local mode="${1:-manual}" failures=0 successes=0 found=0 total=0
-  local result_dir pids=() job_keys=() file name
+  local mode="${1:-manual}" failures=0 successes=0 found=0 total=0 skipped=0 hold
+  local result_dir pids=() job_keys=() file name codex_on claude_on
+  codex_on="$(jq -r '.monitor.codex.enabled != false' "$CONFIG_FILE")"
+  claude_on="$(jq -r '.monitor.claude.enabled != false' "$CONFIG_FILE")"
 
   # Once, before the parallel jobs: store the live Claude login's current tokens
   # (saving it as a new account if it was never added) so its usage is real.
-  if [[ "$(jq -r '.monitor.claude.enabled // true' "$CONFIG_FILE")" == "true" ]]; then
+  if [[ "$claude_on" == true ]]; then
     sync_live_claude_to_store >/dev/null || true
     reconcile_active_claude
   fi
 
   for file in "$CODEX_ACCOUNTS_DIR"/*.json "$CLAUDE_ACCOUNTS_DIR"/*.json; do
     [[ -e "$file" ]] || continue
+    [[ "$file" == "$CODEX_ACCOUNTS_DIR/"* && "$codex_on" != true ]] && continue
+    [[ "$file" == "$CLAUDE_ACCOUNTS_DIR/"* && "$claude_on" != true ]] && continue
     total=$((total + 1))
     found=1
   done
 
   if [[ "$found" -eq 0 ]]; then
-    warn "No accounts have been added."
+    [[ "$mode" == background ]] && write_refresh_status done 0 0 "" 0 0
+    warn "No accounts with monitoring enabled."
     return 1
   fi
 
   [[ "$mode" == "background" ]] && write_refresh_status running 0 "$total" "" 0 0
 
-  result_dir="$RUNTIME_DIR/refresh-$$"
-  mkdir -p "$result_dir"
+  result_dir="$(mktemp -d "$RUNTIME_DIR/refresh-XXXXXX")" || return 1
 
   for file in "$CODEX_ACCOUNTS_DIR"/*.json; do
     [[ -e "$file" ]] || continue
     name="$(basename "$file" .json)"
+    [[ "$codex_on" == true ]] || continue
+    if hold="$(retry_hold codex "$name")"; then
+      printf 'codex/%s: skipped (%s)\n' "$name" "$hold"
+      skipped=$((skipped + 1))
+      continue
+    fi
     job_keys+=("codex:$name")
     printf 'Refreshing Codex/%s...\n' "$name"
     (
@@ -323,6 +408,12 @@ refresh_all() {
   for file in "$CLAUDE_ACCOUNTS_DIR"/*.json; do
     [[ -e "$file" ]] || continue
     name="$(basename "$file" .json)"
+    [[ "$claude_on" == true ]] || continue
+    if hold="$(retry_hold claude "$name")"; then
+      printf 'claude/%s: skipped (%s)\n' "$name" "$hold"
+      skipped=$((skipped + 1))
+      continue
+    fi
     job_keys+=("claude:$name")
     printf 'Refreshing Claude/%s...\n' "$name"
     (
@@ -334,12 +425,12 @@ refresh_all() {
   done
 
   local pid
-  for pid in "${pids[@]}"; do
+  for pid in ${pids[@]+"${pids[@]}"}; do
     wait "$pid" 2>/dev/null || true
   done
 
   local job provider acct result
-  for job in "${job_keys[@]}"; do
+  for job in ${job_keys[@]+"${job_keys[@]}"}; do
     provider="${job%%:*}"
     acct="${job##*:}"
     result="$(cat "$result_dir/$provider-$acct" 2>/dev/null)"
@@ -353,12 +444,12 @@ refresh_all() {
   done
   rm -rf "$result_dir"
 
-  local done_count=$((successes + failures))
+  local done_count=$((successes + failures + skipped))
   if [[ "$mode" == "background" ]]; then
     if [[ "$failures" -eq 0 ]]; then
-      write_refresh_status done "$done_count" "$total" "" "$successes" "$failures"
+      write_refresh_status done "$done_count" "$total" "" "$successes" "$failures" "$skipped"
     else
-      write_refresh_status failed "$done_count" "$total" "" "$successes" "$failures"
+      write_refresh_status failed "$done_count" "$total" "" "$successes" "$failures" "$skipped"
     fi
   fi
   [[ "$failures" -eq 0 ]]
@@ -373,6 +464,7 @@ write_refresh_status() {
     --argjson done "$done" \
     --argjson total "$total" \
     --argjson ok "$ok" \
+    --argjson skipped "${7:-0}" \
     --argjson failures "$failures" \
     '{
       state:$state,
@@ -381,6 +473,7 @@ write_refresh_status() {
       done:$done,
       total:$total,
       ok:$ok,
+      skipped:$skipped,
       failures:$failures
     }' >"$REFRESH_STATUS_FILE.tmp" 2>/dev/null || return 0
   chmod 600 "$REFRESH_STATUS_FILE.tmp" 2>/dev/null || true
@@ -409,11 +502,10 @@ refresh_status_line() {
       updated_text="$(TZ="$timezone" date -r "$updated_epoch" '+%H:%M' 2>/dev/null ||
         TZ="$timezone" date -d "@$updated_epoch" '+%H:%M' 2>/dev/null)"
     fi
-    if [[ "$state" == "done" ]]; then
-      printf '%sLast background refresh:%s %s, %s ok, 0 failed\n' "$DIM" "$RESET" "$updated_text" "$ok"
-    else
-      printf '%sLast background refresh:%s %s, %s/%s done, %s failed\n' "$YELLOW" "$RESET" "$updated_text" "$done" "$total" "$failures"
-    fi
+    local skipped color="$DIM"
+    skipped="$(jq -r '.skipped // 0' "$REFRESH_STATUS_FILE")"
+    [[ "$state" == failed ]] && color="$YELLOW"
+    printf '%sLast background refresh:%s %s, %s ok, %s failed, %s skipped\n' "$color" "$RESET" "$updated_text" "$ok" "$failures" "$skipped"
   fi
 }
 
@@ -540,10 +632,9 @@ recommendation_label() {
   fi
 }
 
-# The 5h window is mandatory for Codex only when its toggle is on. Claude uses
-# it whenever the API reports one (it may be null; then weekly alone decides).
-five_hour_required() {
-  [[ "$1" == "codex" && "$CODEX_FIVE_HOUR_LIMIT_ENABLED" == "1" ]]
+# Some plans expose only a 7-day or 30-day quota.
+quota_period() {
+  jq -r '(.limits.weekly.duration_minutes // 10080) / 1440 | tostring + "d"' "$1"
 }
 
 five_hour_counts() {
@@ -567,11 +658,11 @@ recommendation_reason() {
   elif awk "BEGIN { exit !($week >= 95) }"; then
     reasons+=("weekly usage is almost full")
   fi
-  if [[ "$resetw_hours" != "-" ]] && awk "BEGIN { exit !($resetw_hours <= 24) }"; then
+  if [[ "$resetw_hours" != "-" ]] && awk "BEGIN { exit !($resetw_hours > 0 && $resetw_hours <= 24) }"; then
     reasons+=("weekly reset is near")
   fi
   if five_hour_counts "$provider" "$five" &&
-    [[ "$reset5_hours" != "-" ]] && awk "BEGIN { exit !($reset5_hours <= 1) }"; then
+    [[ "$reset5_hours" != "-" ]] && awk "BEGIN { exit !($reset5_hours > 0 && $reset5_hours <= 1) }"; then
     reasons+=("5h reset is soon")
   fi
   [[ "$stale" == "1" ]] && reasons+=("usage data is stale")
@@ -612,8 +703,7 @@ score_account() {
 
   five="$(jq -r '.limits.five_hour.used_percent // empty' "$usage")"
   week="$(jq -r '.limits.weekly.used_percent // empty' "$usage")"
-  if [[ ! "$week" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
-    { five_hour_required "$provider" && ! [[ "$five" =~ ^[0-9]+([.][0-9]+)?$ ]]; }; then
+  if [[ ! "$week" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     printf '%s\t%s\t%s\t%s\t%s\n' "$name" "-80" "usage data is incomplete" "blocked" ""
     return
   fi
@@ -650,10 +740,11 @@ score_account() {
         if (five >= 95) score -= 50
         else if (five >= 90) score -= 30
       } else {
-        score = 80 * (1 - week / 100)
+        score = 70 * (1 - week / 100)
       }
       score += 15 * reset_bonus(resetw_hours, 6, 24, 72)
       score += stale ? 0 : 5
+      if (use_five_hour && five >= 100) score = -100
       if (week >= 100) score -= 100
       else if (week >= 95) score -= 50
       else if (week >= 90) score -= 25
@@ -677,13 +768,16 @@ weekly_pace() {
   [[ "$week" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
   resetw="$(reset_epoch "$usage" weekly)"
   [[ "$resetw" =~ ^[0-9]+$ ]] || return 1
-  awk -v used="$week" -v reset="$resetw" -v now="$(date +%s)" '
+  local period
+  period="$(quota_period "$usage")"
+  awk -v days="${period%d}" -v used="$week" -v reset="$resetw" -v now="$(date +%s)" '
     BEGIN {
       left = (reset - now) / 86400
       if (left < 0) left = 0
-      if (left > 7) left = 7
-      elapsed = 7 - left
-      expected = elapsed / 7 * 100
+      if (days <= 0) days = 7
+      if (left > days) left = days
+      elapsed = days - left
+      expected = elapsed / days * 100
       diff = used - expected
       remaining = 100 - used; if (remaining < 0) remaining = 0
       need = left > 0 ? remaining / (left > 1 ? left : 1) : 0
@@ -717,6 +811,7 @@ pace_pick() {
     row="$(weekly_pace "$provider" "$name")" || continue
     IFS=$'\t' read -r state used left _ <<<"$row"
     [[ "$state" == "behind" || "$state" == "on_pace" ]] || continue
+    jq -e '(.limits.five_hour.used_percent // 0) < 100' "$(usage_file "$provider" "$name")" >/dev/null || continue
     if awk "BEGIN { exit !($left < $best_left) }"; then
       best="$name" best_left="$left"
     fi
@@ -781,9 +876,15 @@ print_recommendation_bar() {
     five="-"
     week="-"
   fi
-  if [[ "$week" =~ ^[0-9]+([.][0-9]+)?$ ]] &&
-    { ! five_hour_required "$provider" || [[ "$five" =~ ^[0-9]+([.][0-9]+)?$ ]]; }; then
+  if (( score < 0 )); then
+    printf '%sRecommendation%s\n  No %s account recommended. Check usage with aic doctor.\n\n' "$BOLD" "$RESET" "$label"
+    return 0
+  fi
+  if [[ "$week" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     reason="$(recommendation_reason "$provider" "$five" "$week" "$reset5_hours" "$resetw_hours" "$stale")"
+    local period
+    period="$(quota_period "$usage")"
+    [[ "$period" == 7d ]] || reason="${reason//weekly/$period}"
   else
     reason="refresh usage first"
   fi
@@ -801,7 +902,7 @@ account_choice_label() {
   local provider="$1" name="$2" best_name="$3" score="$4" usage five week reset5 resetw label suffix
   usage="$(usage_file "$provider" "$name")"
   suffix=""
-  [[ "$name" == "$best_name" ]] && suffix="  ★ best"
+  [[ "$name" == "$best_name" && "$score" -ge 0 ]] && suffix="  ★ best"
   label="$(recommendation_label "$score")"
 
   if [[ ! -f "$usage" ]]; then
@@ -823,11 +924,12 @@ account_choice_label() {
   reset5="$(format_reset "$usage" five_hour time)"
   resetw="$(format_reset "$usage" weekly datetime)"
   if [[ "$provider" == "codex" && "$CODEX_FIVE_HOUR_LIMIT_ENABLED" != "1" ]]; then
-    printf '%-18s [5h unlimited] [7d %3s%% → %s]  %s%s' \
-      "$name" "$week" "$resetw" "$label" "$suffix"
+    printf '%-18s [5h unlimited] [%s %3s%% → %s]  %s%s' \
+      "$name" "$(quota_period "$usage")" "$week" "$resetw" "$label" "$suffix"
   else
-    printf '%-18s [5h %3s%% → %s] [7d %3s%% → %s]  %s%s' \
-      "$name" "$five" "$reset5" "$week" "$resetw" "$label" "$suffix"
+    if [[ "$five" == "-" ]]; then five="--"; else five="$five%"; fi
+    printf '%-18s [5h %4s → %s] [%s %3s%% → %s]  %s%s' \
+      "$name" "$five" "$reset5" "$(quota_period "$usage")" "$week" "$resetw" "$label" "$suffix"
   fi
 }
 
@@ -872,6 +974,7 @@ next_refresh_countdown() {
   local enabled interval_minutes
   enabled="$(jq -r '.schedule.enabled // false' "$CONFIG_FILE")"
   [[ "$enabled" == "true" ]] || { printf 'off'; return 0; }
+  scheduler_missing && { printf 'scheduler missing'; return 0; }
   interval_minutes="$(jq -r '.schedule.interval_minutes // 60' "$CONFIG_FILE")"
   [[ "$interval_minutes" =~ ^[0-9]+$ ]] || interval_minutes=60
 
@@ -890,4 +993,58 @@ next_refresh_countdown() {
   else
     printf 'in %dm' "$((remaining / 60))"
   fi
+}
+
+# Offline diagnostics deliberately omit raw server messages and credentials.
+usage_doctor() {
+  local provider name file state action enabled interval
+  printf 'AI Account Center %s  ·  cached checks\n' "$APP_VERSION"
+  if jq -e '.schedule.enabled == true' "$CONFIG_FILE" >/dev/null; then
+    interval="$(jq -r '.schedule.interval_minutes' "$CONFIG_FILE")"
+    if scheduler_missing; then
+      printf 'Schedule  missing launchd job · Settings → Schedule → %sm\n' "$interval"
+    else
+      printf 'Schedule  configured every %sm\n' "$interval"
+    fi
+  else
+    printf 'Schedule  off\n'
+  fi
+  for provider in codex claude; do
+    enabled="$(jq -r --arg p "$provider" '.monitor[$p].enabled != false' "$CONFIG_FILE")"
+    if [[ "$enabled" != true ]]; then
+      printf '%s  monitoring disabled\n' "$provider"
+      continue
+    fi
+    while IFS= read -r name; do
+      [[ -n "$name" ]] || continue
+      file="$(usage_file "$provider" "$name")"
+      state=missing
+      if [[ -s "$file" ]]; then
+        state="$(jq -r '
+          if .status == "ok" then
+            if (.limits.weekly.used_percent | type) != "number" then "incomplete"
+            elif (now - (try (.checked_at | fromdateiso8601) catch 0)) > 1800 then "stale"
+            else "ok" end
+          else .retry.kind // "legacy" end' "$file" 2>/dev/null)" || state=invalid
+      fi
+      if [[ "$state" == legacy ]]; then
+        state="$(jq -r '.error // ""' "$file" | retry_kind)"
+      fi
+      case "$state" in
+        ok) action="$(quota_period "$file") quota" ;;
+        org-policy) action="Ask the organization admin about OAuth access" ;;
+        re-login) action="Manage accounts → $name → Re-login" ;;
+        rate-limit) action="Eligible on next refresh" ;;
+        *) action="aic refresh $provider $name" ;;
+      esac
+      local hold
+      if hold="$(retry_hold "$provider" "$name")"; then
+        case "$state" in
+          re-login|org-policy) action="$hold · $action" ;;
+          *) action="$hold" ;;
+        esac
+      fi
+      printf '%-26s %-11s %s\n' "$provider/$name" "$state" "$action"
+    done < <("${provider}_names")
+  done
 }

@@ -242,6 +242,21 @@ login_codex_browser() {
   printf 'Switch to "%s" anytime from the menu: Switch account → Codex.\n' "$name"
 }
 
+# Compare credential timestamps, since copying auth.json changes its mtime.
+codex_auth_newer() {
+  local left right
+  left="$(access_token_exp "$1")"
+  right="$(access_token_exp "$2")"
+  if [[ "$left" =~ ^[0-9]+$ && "$right" =~ ^[0-9]+$ && "$left" != "$right" ]]; then
+    (( left > right ))
+    return
+  fi
+  jq -es '
+    def stamp: .last_refresh // "" | sub("Z$"; "");
+    (.[0] | stamp) > (.[1] | stamp)
+  ' "$1" "$2" >/dev/null 2>&1
+}
+
 sync_active_codex() {
   local active auth destination
   active="$(active_codex_name)"
@@ -253,6 +268,7 @@ sync_active_codex() {
   [[ -f "$destination" ]] || return 0
 
   if [[ "$(codex_identity_key "$auth")" == "$(codex_identity_key "$destination")" ]]; then
+    codex_auth_newer "$destination" "$auth" && return 0
     cp "$auth" "$destination.tmp"
     chmod 600 "$destination.tmp"
     mv -f "$destination.tmp" "$destination"

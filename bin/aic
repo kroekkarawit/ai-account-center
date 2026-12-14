@@ -52,8 +52,9 @@ Everything is driven from the interactive menu — just run:
 
 A few non-interactive commands exist for scripting and the background scheduler:
 
-  aic refresh [codex|claude NAME]   Refresh usage for all accounts, or one
+  aic refresh [codex|claude NAME]   Refresh eligible accounts, or force one
   aic status                        Print cached usage for all accounts
+  aic doctor                        Check cached errors, monitors and scheduler
   aic update [REF]                  Update $APP_NAME from GitHub
   aic uninstall [--purge-data]      Remove the install; keeps account data
   aic version                       Print the version
@@ -73,6 +74,7 @@ main() {
 
   require_command jq
   ensure_dirs
+  if [[ "$command" == doctor ]]; then usage_doctor; return; fi
   reconcile_active_codex
   reconcile_active_claude
 
@@ -80,7 +82,10 @@ main() {
     tui) interactive_menu ;;
     status) print_status ;;
     refresh)
-      if [[ "${1:-}" == "--scheduled" || -z "${1:-}" ]]; then
+      if [[ "${1:-}" == "--scheduled" ]]; then
+        background_refresh_running && return 0
+        refresh_all background
+      elif [[ -z "${1:-}" ]]; then
         refresh_all
       elif [[ "${1:-}" == "codex" && -n "${2:-}" ]]; then
         refresh_codex_account "$2"

@@ -148,3 +148,8 @@ uninstall_scheduler() {
   esac
 }
 
+
+scheduler_missing() {
+  [[ "$(uname -s)" == Darwin ]] &&
+    ! launchctl print "gui/$(id -u)/com.local.ai-account-center" >/dev/null 2>&1
+}

@@ -385,9 +385,40 @@ chmod +x "$TMP/bin/codex"
 test "$(jq -r '.limits.five_hour.remaining_percent' "$AIC_DATA_DIR/usage/codex-personal.json")" = "88"
 test "$(jq -r '.limits.weekly.remaining_percent' "$AIC_DATA_DIR/usage/codex-personal.json")" = "66"
 
+# A running Codex session and a fresh AIC login can have different tokens.
+stored="$(codex_account_file personal)"
+live="$AIC_CODEX_HOME/auth.json"
+cp "$live" "$TMP/original-auth"
+jq '.last_refresh="2026-06-16T00:00:00Z" | .tokens.access_token="live-new"' "$stored" >"$live"
+refresh_codex_account personal background
+cmp "$stored" "$live"
+jq '.last_refresh="2026-06-17T00:00:00Z" | .tokens.access_token="stored-new"' "$live" >"$stored"
+refresh_codex_account personal
+test "$(jq -r .tokens.access_token "$live")" = live-new
+sync_active_codex
+test "$(jq -r .tokens.access_token "$stored")" = stored-new
+cp "$TMP/original-auth" "$live"
+cp "$live" "$stored"
+
 AIC_TEST_CODEX_WEEKLY_PRIMARY=1 "$ROOT/bin/aic" refresh codex personal
 test "$(jq -r '.limits.five_hour.used_percent' "$AIC_DATA_DIR/usage/codex-personal.json")" = "null"
 test "$(jq -r '.limits.weekly.remaining_percent' "$AIC_DATA_DIR/usage/codex-personal.json")" = "98"
+
+test "$(score_account codex personal | cut -f2)" -gt 0
+usage_path="$(usage_file codex personal)"
+jq '.limits.weekly.duration_minutes=43200 | .limits.weekly.resets_at_epoch=(now+30*86400|floor)' "$usage_path" >"$TMP/month"
+cp "$TMP/month" "$usage_path"
+test "$(quota_period "$usage_path")" = 30d
+test "$(weekly_pace codex personal | cut -f4)" = 3
+assert_contains "$("$ROOT/bin/aic" doctor)" "30d quota"
+config_set monitor.codex.enabled false >/dev/null
+config_set monitor.claude.enabled false >/dev/null
+refresh_all background >/dev/null 2>&1 || true
+test "$(jq .total "$REFRESH_STATUS_FILE")" = 0
+cmp "$TMP/month" "$usage_path"
+config_set monitor.codex.enabled true >/dev/null
+config_set monitor.claude.enabled true >/dev/null
+AIC_TEST_CODEX_WEEKLY_PRIMARY=1 "$ROOT/bin/aic" refresh codex personal
 
 jq '.account = "company" |
     .limits.five_hour.used_percent = 1 |
@@ -460,9 +491,64 @@ cat >"$TMP/bin/curl" <<'SH'
 SH
 "$ROOT/bin/aic" refresh claude personal >/dev/null 2>&1 || true
 test "$(jq -r '.status' "$AIC_DATA_DIR/usage/claude-personal.json")" = "error"
+jq -e '.retry.kind=="rate-limit"' "$AIC_DATA_DIR/usage/claude-personal.json" >/dev/null
+printf '#!/bin/sh\necho 429\n' >"$TMP/bin/curl"
+"$ROOT/bin/aic" refresh claude personal || true
+jq -e '.retry.kind=="rate-limit" and .retry.attempt==2' "$AIC_DATA_DIR/usage/claude-personal.json" >/dev/null
+printf '#!/bin/sh\nexit 28\n' >"$TMP/bin/curl"
+if "$ROOT/bin/aic" refresh claude personal; then echo "Timeout recorded as success"; exit 1; fi
+jq -e '.status == "error" and (.error | contains("network"))' "$AIC_DATA_DIR/usage/claude-personal.json" >/dev/null
+output="$(print_claude_recommendations)"
+assert_contains "$output" "No Claude account recommended"
+[[ "$output" != *"★ best"* ]]
 mv "$TMP/curl-two-windows" "$TMP/bin/curl"
 "$ROOT/bin/aic" refresh claude personal
 test "$(jq -r '.limits.five_hour.remaining_percent' "$AIC_DATA_DIR/usage/claude-personal.json")" = "96"
+
+jq -e '.status=="ok" and (has("retry") | not)' "$AIC_DATA_DIR/usage/claude-personal.json" >/dev/null
+# Smart Retry uses the usage cache so that independent invocations agree.
+(
+  CODEX_ACCOUNTS_DIR="$TMP/retry-codex"
+  CLAUDE_ACCOUNTS_DIR="$TMP/retry-claude"
+  USAGE_DIR="$TMP/retry-usage"
+  REFRESH_STATUS_FILE="$TMP/retry-status"
+  mkdir -p "$CODEX_ACCOUNTS_DIR" "$CLAUDE_ACCOUNTS_DIR" "$USAGE_DIR"
+  touch "$CLAUDE_ACCOUNTS_DIR/one.json" "$CODEX_ACCOUNTS_DIR/two.json"
+  sync_live_claude_to_store() { :; }
+  reconcile_active_claude() { :; }
+  refresh_claude_account() { touch "$TMP/probed-claude"; }
+  refresh_codex_account() { touch "$TMP/probed-codex"; }
+  one="$(usage_file claude one)"
+  two="$(usage_file codex two)"
+  write_error_usage claude one "Token expired and refresh failed (HTTP 400: Refresh token expired)."
+  write_error_usage codex two "Token expired and refresh failed (HTTP 503)"
+  test "$(retry_hold claude one)" = "paused until re-login"
+  test "$(retry_hold codex two)" = "retry in 1m"
+  write_error_usage codex two "network timeout"
+  test "$(retry_hold codex two)" = "retry in 2m"
+  refresh_all background >/dev/null
+  jq -e '.done==2 and .skipped==2 and .failures==0 and .ok==0' "$REFRESH_STATUS_FILE" >/dev/null
+  test ! -e "$TMP/probed-claude"
+  test ! -e "$TMP/probed-codex"
+  jq '.checked_at=((now-121)|floor|todateiso8601)' "$two" >"$TMP/aged"
+  mv "$TMP/aged" "$two"
+  refresh_all background >/dev/null
+  test -f "$TMP/probed-codex"
+  test ! -e "$TMP/probed-claude"
+  jq -e '.skipped==1 and .ok==1' "$REFRESH_STATUS_FILE" >/dev/null
+  touch -t 200001010101 "$one"
+  if retry_hold claude one; then echo "Updated account was blocked"; exit 1; fi
+  write_error_usage codex two "HTTP 429"
+  test "$(retry_hold codex two)" = "retry in 15m"
+  for n in 1 2 3 4 5 6 7; do write_error_usage codex two "Rate limited"; done
+  test "$(retry_hold codex two)" = "retry in 1h 0m"
+  write_error_usage claude one "OAuth authentication is currently not allowed for this organization."
+  jq 'del(.retry)' "$one" >"$TMP/legacy-error"
+  mv "$TMP/legacy-error" "$one"
+  test "$(retry_hold claude one)" = "retry in 24h 0m"
+  test "$(retry_kind <<<token_expired)" = retry
+  test "$(retry_kind <<<invalid_grant)" = re-login
+)
 
 # Expired Claude OAuth access tokens are refreshed before probing
 # /api/oauth/usage, then the rotated refresh chain is synced back atomically.

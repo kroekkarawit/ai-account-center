@@ -57,6 +57,7 @@ aic refresh                  # refresh cached usage for all accounts
 aic refresh codex NAME       # refresh a single account
 aic refresh claude NAME
 aic status                   # print cached usage for all accounts
+aic doctor                   # check cached errors, monitors and scheduler without network requests
 aic update [REF]             # update from GitHub
 aic uninstall                # remove the install, keep account data
 aic uninstall --purge-data   # also delete ~/.ai-account-center (tokens included)
@@ -209,7 +210,7 @@ background refresh schedule.
 
 ## Monitoring
 
-**Refresh all usage** (or `aic refresh`) updates every stored account:
+**Refresh all usage** (or `aic refresh`) checks eligible accounts:
 
 - **Codex** — calls the CLI app-server's `account/rateLimits/read` method. No
   inference prompt is sent and no model tokens are consumed.
@@ -217,6 +218,22 @@ background refresh schedule.
 
 These provider details are implementation-dependent and may need updates when
 either CLI changes.
+
+### Smart Retry
+
+Bulk refreshes from the menu, CLI and scheduler respect per-account cooldowns.
+Run `aic doctor` to see why an account is paused. Use `aic refresh codex NAME`
+or `aic refresh claude NAME` to check one account immediately. The same override
+is available in **Manage accounts → Refresh this account**.
+
+- Network and other temporary errors wait 1, 2, 4, 8, 16, 32, then 60 minutes.
+- Rate limits wait 15, 30, then 60 minutes.
+- Organization OAuth restrictions are checked again after 24 hours.
+- Expired or revoked refresh tokens pause until credentials change or you retry manually.
+
+These are minimum waits. The next bulk refresh after the wait makes the request.
+No new timer is installed. A successful check clears the failure count.
+Skipped accounts keep their last error and are counted separately.
 
 ## Background schedule
 

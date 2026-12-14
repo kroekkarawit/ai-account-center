@@ -172,13 +172,13 @@ manage_account_menu() {
       ;;
     relogin)
       if [[ "$provider" == "Codex" ]]; then
-        with_lock relogin_codex_browser "$name"
+        with_lock relogin_codex_browser "$name" && refresh_codex_account "$name"
       else
-        with_lock relogin_claude_oauth "$name"
+        with_lock relogin_claude_oauth "$name" && refresh_claude_account "$name"
       fi
       ;;
     reimport)
-      with_lock reimport_codex_auth_json "$name"
+      with_lock reimport_codex_auth_json "$name" && refresh_codex_account "$name"
       ;;
     activate)
       clear_account_inactive "$pkey" "$name"
@@ -272,7 +272,7 @@ fit_width() {
 compact_quota_cell() {
   local used="$1" reset="$2" width="$3" color
   if [[ ! "$used" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-    printf "%s%-${width}s%s" "$DIM" "░░░░░   -- -" "$RESET"
+    printf "%s░░░░░ %-$((width - 6))s%s" "$DIM" "  -- -" "$RESET"
     return
   fi
   color="$(quota_color "$used")"
@@ -285,7 +285,7 @@ print_status_compact() {
   local cols="$1" active_name provider dir file name usage marker status five week pick label color
   local errors=() timezone epoch resetw
   timezone="$(jq -r '.display.timezone // "Asia/Bangkok"' "$CONFIG_FILE")"
-  printf '%s   %-16s %-18s %-20s %s%s\n' "$BOLD" "ACCOUNT" "5H" "7D" "PACE" "$RESET"
+  printf '%s   %-16s %-18s %-20s %s%s\n' "$BOLD" "ACCOUNT" "5H" "LIMIT" "PACE" "$RESET"
   for provider in codex claude; do
     if [[ "$provider" == "codex" ]]; then
       dir="$CODEX_ACCOUNTS_DIR" color="$CYAN" active_name="$(active_codex_name)"
@@ -307,7 +307,9 @@ print_status_compact() {
       fi
       status="$(jq -r '.status // "error"' "$usage")"
       if [[ "$status" != "ok" ]]; then
-        errors+=("$provider/$name: $(jq -r '.error // "unknown"' "$usage")")
+        local hint
+        hint="$(retry_hold "$provider" "$name" || true)"
+        errors+=("$provider/$name: ${hint:+$hint · }$(jq -r '.error // "unknown"' "$usage")")
         printf '%sERR — see errors below%s\n' "$RED" "$RESET"
         continue
       fi
@@ -323,6 +325,11 @@ print_status_compact() {
       resetw="-"
       [[ -n "$epoch" ]] && resetw="$(TZ="$timezone" date -r "$epoch" '+%a %H:%M' 2>/dev/null ||
         TZ="$timezone" date -d "@$epoch" '+%a %H:%M' 2>/dev/null)"
+      if [[ "$(quota_period "$usage")" != 7d ]]; then
+        resetw="$(quota_period "$usage") $(TZ="$timezone" date -r "$epoch" '+%m/%d' 2>/dev/null || TZ="$timezone" date -d "@$epoch" '+%m/%d' 2>/dev/null)"
+      else
+        [[ -z "$epoch" ]] || resetw="7d $(TZ="$timezone" date -r "$epoch" '+%a %H' 2>/dev/null || TZ="$timezone" date -d "@$epoch" '+%a %H' 2>/dev/null)"
+      fi
       compact_quota_cell "$week" "$resetw" 20
       printf ' %s\n' "$(pace_badge "$provider" "$name" "$pick")"
     done
@@ -351,7 +358,7 @@ print_status() {
   active_claude="$(active_claude_name)"
   local errors=()
   printf '%s%-9s   %-17s %-29s %-37s %s%s\n' \
-    "$BOLD" "PROVIDER" "ACCOUNT" "5-HOUR STATUS" "7-DAY LIMIT" "PACE" "$RESET"
+    "$BOLD" "PROVIDER" "ACCOUNT" "5-HOUR STATUS" "LONG-TERM LIMIT" "PACE" "$RESET"
   printf '%s%-9s   %-17s %-29s %-37s %s%s\n' \
     "$DIM" "--------" "-----------------" "----------------------------" "-------------------------------------" "---------" "$RESET"
 
@@ -392,7 +399,9 @@ print_status() {
       if [[ "$status" != "ok" ]]; then
         local full_error
         full_error="$(jq -r '.error // "unknown"' "$usage")"
-        errors+=("$provider/$name: $full_error")
+        local hint
+        hint="$(retry_hold "$provider" "$name" || true)"
+        errors+=("$provider/$name: ${hint:+$hint · }$full_error")
         printf '%s%-9s%s %s%-17s %s' \
           "$provider_color" "$provider_label" "$RESET" "$marker" "$(fit_width "$name" 17)" "$RED"
         if [[ "$provider" == "codex" && "$CODEX_FIVE_HOUR_LIMIT_ENABLED" != "1" ]]; then
@@ -416,7 +425,7 @@ print_status() {
         format_quota_badge "5h" "$five" "$reset5"
         printf ' '
       fi
-      format_quota_badge "7d" "$week" "$resetw"
+      format_quota_badge "$(quota_period "$usage")" "$week" "$resetw"
       printf ' %s\n' "$(pace_badge "$provider" "$name" "$pick")"
     done
   done
@@ -719,7 +728,8 @@ automatically, so you never re-import. Closing the terminal also frees the
 session.
 
 MONITORING
-"Refresh all usage" updates every stored account.
+"Refresh all usage" skips accounts on cooldown or awaiting re-login.
+Use Manage accounts → Refresh this account to retry immediately.
 Codex usage is read from account/rateLimits/read without an inference prompt.
 Claude full OAuth uses its usage endpoint.
 
@@ -834,7 +844,8 @@ RUN A PROFILE SESSION  (เฉพาะ terminal นี้)
 แล้ว sync token ล่าสุดกลับให้อัตโนมัติ จึงไม่ต้อง import ใหม่ (ปิด terminal ก็ปลดได้เช่นกัน)
 
 การ MONITOR
-"Refresh all usage" อัปเดตข้อมูลทุกบัญชี
+"Refresh all usage" ข้ามบัญชีที่รอลองใหม่หรือรอเข้าสู่ระบบ
+หากต้องการลองทันที เลือก Manage accounts → Refresh this account
 Codex อ่าน account/rateLimits/read โดยไม่ยิง inference prompt
 Claude full OAuth ใช้ usage endpoint
 
@@ -968,9 +979,9 @@ interactive_config_editor() {
 
   while true; do
     tz="$(jq -r '.display.timezone // "Asia/Bangkok"' "$CONFIG_FILE")"
-    codex_on="$(jq -r '.monitor.codex.enabled // true' "$CONFIG_FILE")"
+    codex_on="$(jq -r '.monitor.codex.enabled != false' "$CONFIG_FILE")"
     codex_timeout="$(jq -r '.monitor.codex.timeout_seconds // 120' "$CONFIG_FILE")"
-    claude_on="$(jq -r '.monitor.claude.enabled // true' "$CONFIG_FILE")"
+    claude_on="$(jq -r '.monitor.claude.enabled != false' "$CONFIG_FILE")"
     claude_timeout="$(jq -r '.monitor.claude.timeout_seconds // 15' "$CONFIG_FILE")"
     probe_model="$(jq -r '.monitor.claude.probe_model // "claude-haiku-4-5-20251001"' "$CONFIG_FILE")"
     sched_on="$(jq -r '.schedule.enabled // false' "$CONFIG_FILE")"

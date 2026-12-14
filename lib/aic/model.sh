@@ -233,7 +233,7 @@ profile_supports_target() {
     return 1
   fi
   case "$target" in
-    claude) jq -e '(.claude_enabled // true) != false' "$file" >/dev/null 2>&1 ;;
+    claude) jq -e '.claude_enabled != false' "$file" >/dev/null 2>&1 ;;
     codex) return 0 ;;
     opencode) jq -e '(.opencode_provider_id // empty) != ""' "$file" >/dev/null 2>&1 ;;
     *) return 1 ;;
